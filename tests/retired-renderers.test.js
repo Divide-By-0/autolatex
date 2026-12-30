@@ -80,10 +80,7 @@ test('no sidebar offers a retired renderer', () => {
     const renderers = options(app, 'renderer');
     assert.deepEqual(renderers.filter(r => r === 'sciweavers'), [], `${app} renderer selector`);
     assert.ok(renderers.includes('auto') && renderers.includes('texrendr'), `${app} keeps live renderers`);
-    const sidebar = fs.readFileSync(path.join(root, app, 'Sidebar.ts'), 'utf8');
-    // The selector no longer has a sciweavers <option>, so a saved value must be mapped to a
-    // real one - otherwise jQuery .val() leaves the box blank and posts the dead choice back.
-    assert.match(sidebar, /retiredOrDeprioritized[\s\S]{0,200}"sciweavers"/,
-      `${app}/Sidebar.ts must map a saved sciweavers preference to Automatic`);
+    // NOTE: sidebar-preferences.test.js runs loadPreferences with a saved sciweavers value and
+    // checks it maps to Automatic instead of leaving the selector blank.
   }
 });

@@ -48,6 +48,15 @@ file read confirmed `exists: false` for input `$1$`. Compiling `Workspace/Docs.t
 in memory fixes the harness dependency; both existing regression tests then pass.
 
 
+## Slides double rendering
+
+`slides-double-render.test.js` runs the real `Slides/Code.ts` and `Slides/Sidebar.ts` against
+a simulated deck (`helpers/slides-lag-harness.js`) whose reads can lag behind writes, and which
+can be edited while a render is in progress. The lag is a model inferred from production logs,
+not documented Google behaviour, so it does not replace a check on a live deck.
+
+`sidebar-preferences.test.js` saves settings through Common and reopens each sidebar.
+
 ## Renderer × delimiter × size matrix (PR #71)
 
 `npm run test:matrix` exercises the public `replaceEquations` entry point in

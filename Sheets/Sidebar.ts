@@ -140,18 +140,20 @@ function loadPreferences(choicePrefs: { size: string; delim: string; renderer: s
     $('#size').val('custom');
     $('#custom-size').val(savedSize).show();
   } else {
-    $('#size').val(savedSize);
+    $('#size').val(["smart", "inline", "med", "low"].includes(savedSize) ? savedSize : "smart");
     $('#custom-size').hide();
   }
-  $('#delimit').val(choicePrefs.delim);
+  // REASON: jQuery's val() blanks a <select> when no option matches. Nothing is saved before
+  // the first render, so fall back to the defaults instead of clearing the box.
+  const knownDelimiters = $('#delimit option').toArray().map(option => (option as HTMLOptionElement).value);
+  $('#delimit').val(knownDelimiters.includes(choicePrefs.delim) ? choicePrefs.delim : "$$");
   // REASON: Older users may have Codecogs saved from when it was the practical default.
-  // Open the sidebar on Automatic so Codecogs outages don't keep affecting them.
-  // Sciweavers gets the same treatment for a harder reason: it shut down its image endpoint,
-  // the option no longer exists in the selector, and leaving the saved value here would show
-  // an empty renderer box and send a dead choice back to the server.
-  const retiredOrDeprioritized = ["codecogs", "sciweavers"];
-  const rendererPreference = retiredOrDeprioritized.includes(choicePrefs.renderer) ? "auto" : choicePrefs.renderer;
-  const savedRenderer = ["auto", "mathjax", "texrendr"].includes(rendererPreference) ? rendererPreference : "auto";
+  // Common.getPrefs moves those to Automatic once so Codecogs outages don't keep affecting
+  // them; a Codecogs value that still arrives here was picked by the user, so keep it.
+  // Sciweavers is different: it shut down its image endpoint, the option no longer exists in
+  // the selector, and leaving the saved value here would show an empty renderer box and send
+  // a dead choice back to the server.
+  const savedRenderer = ["auto", "codecogs", "mathjax", "texrendr"].includes(choicePrefs.renderer) ? choicePrefs.renderer : "auto";
   $('#renderer').val(savedRenderer);
   $('#insert-text').prop("disabled", false);
   $('#edit-text').prop("disabled", false);
