@@ -61,6 +61,8 @@ interface SlidesClientRenderOptions {
   tableColumn?: number;
   rangeStart: number;
   rangeEnd: number;
+  // Exact text the scan saw at rangeStart..rangeEnd, delimiters included. See rangeStillHolds.
+  sourceText?: string;
   // Estimated position of the equation inside its text box, in points from the box's top-left.
   // Computed at scan time (drift-free) so placement can put each image roughly where its source
   // text was instead of stacking them all in the box corner. posLineHeight lets placement anchor
@@ -99,6 +101,10 @@ interface SlidesEquationRenderResult {
   lastStatus: SlidesEquationRenderStatus;
   successCount: number;
   clientEquations?: SlidesClientRenderOptions[];
+  // Set by the placement calls: positions, in the request array, of equations that now have an
+  // image, and how many were skipped because the slide no longer matched the scan.
+  placedIndexes?: number[];
+  changedCount?: number;
 }
 
 const IntegratedApp = {
@@ -452,6 +458,7 @@ function findAllClientRenderEquationsInTextElement(
       tableColumn: isTableCell(textElement) ? textElement.getColumnIndex() : undefined,
       rangeStart: equationOffsets.start,
       rangeEnd: endOffset,
+      sourceText: equationRange.asRenderedString(),
       posDx: eqOffset.dx,
       posDy: eqOffset.dy,
       posLineHeight: eqOffset.lineHeight,
@@ -875,6 +882,7 @@ function findClientRenderEquationInTextElement(
       tableColumn: isTableCell(textElement) ? textElement.getColumnIndex() : undefined,
       rangeStart: equationOffsets.start,
       rangeEnd: endOffset,
+      sourceText: equationRange.asRenderedString(),
       posDx: eqOffset.dx,
       posDy: eqOffset.dy,
       posLineHeight: eqOffset.lineHeight,
@@ -1237,6 +1245,15 @@ function resolveClientRenderTarget(options: SlidesClientRenderOptions) {
   };
 }
 
+// REASON: scan offsets are only valid for the text the scan read. The slide can change before
+// placement: the user keeps typing, or the scan itself read an old copy of the slide (production
+// logs show a rescan finding equations in a box the previous call had already deleted). Placing
+// anyway inserts a second image and replaces unrelated prose with spaces.
+// Requests from sidebars opened before sourceText existed are not checked.
+function rangeStillHolds(range: GoogleAppsScript.Slides.TextRange, options: SlidesClientRenderOptions) {
+  return options.sourceText === undefined || range.asRenderedString() === options.sourceText;
+}
+
 // Advance a { x, line } cursor over plain text using per-glyph widths (points), wrapping when the
 // running line width exceeds usableWidthPt. Mutates the cursor.
 function advanceCursorOverText(cursor: { x: number; line: number }, text: string, fontPt: number, usableWidthPt: number, table?: { [ch: string]: number }) {
@@ -1313,6 +1330,8 @@ function placeImageAndFillSpaces(
 
 function clientRenderComplete(equations: SlidesClientRenderPayload[]): SlidesEquationRenderResult {
   let successCount = 0;
+  let changedCount = 0;
+  const placedIndexes: number[] = [];
 
   // REASON: lay out each box's equations left-to-right with a running cursor that advances by each
   // equation's RENDERED image width (not its wider source-text width). That is what stops a second
@@ -1331,6 +1350,7 @@ function clientRenderComplete(equations: SlidesClientRenderPayload[]): SlidesEqu
       const target = resolveClientRenderTarget(group[0].options);
       if (!target) {
         console.warn("MathJax Slides target disappeared before completion:", group[0].options.pageElementId);
+        changedCount += group.length;
         continue;
       }
       const originalText = target.textRange.asRenderedString();
@@ -1357,11 +1377,18 @@ function clientRenderComplete(equations: SlidesClientRenderPayload[]): SlidesEqu
         const liveStart = o.rangeStart + liveDelta;
         const liveEnd = Math.min(target.textRange.getLength(), o.rangeEnd + liveDelta);
         if (liveStart >= liveEnd) {
+          changedCount++;
           prevEnd = o.rangeEnd;
           continue;
         }
 
         const equationRange = target.textRange.getRange(liveStart, liveEnd);
+        if (!rangeStillHolds(equationRange, o)) {
+          console.warn("MathJax Slides equation text changed before completion:", o.pageElementId);
+          changedCount++;
+          prevEnd = o.rangeEnd;
+          continue;
+        }
         const blob = Utilities.newBlob(Utilities.base64Decode(equation.renderedEquationB64), "image/png");
         const placed = placeImageAndFillSpaces(target, o, bounds, equationRange, liveStart, blob, { dx: posDx, dy: posDy, lineHeight });
 
@@ -1372,6 +1399,7 @@ function clientRenderComplete(equations: SlidesClientRenderPayload[]): SlidesEqu
         liveDelta += placed.spaceCount - (o.rangeEnd - o.rangeStart); // net length change from the space-fill
         prevEnd = o.rangeEnd;
         successCount++;
+        placedIndexes.push(equations.indexOf(equation));
       }
 
       // REASON: a box that is now only whitespace held nothing but equations — drop it so the image
@@ -1389,7 +1417,9 @@ function clientRenderComplete(equations: SlidesClientRenderPayload[]): SlidesEqu
 
   return {
     lastStatus: successCount > 0 ? SlidesEquationRenderStatus.Success : SlidesEquationRenderStatus.AllRenderersFailed,
-    successCount
+    successCount,
+    placedIndexes,
+    changedCount
   };
 }
 
@@ -1400,20 +1430,33 @@ function clientRenderComplete(equations: SlidesClientRenderPayload[]): SlidesEqu
  */
 function clientRenderFailed(equations: { options: SlidesClientRenderOptions }[]): SlidesEquationRenderResult {
   let successCount = 0;
+  let changedCount = 0;
   let authorizationFailure = false;
+  const placedIndexes: number[] = [];
 
   for (const equation of equations) {
     try {
       const target = resolveClientRenderTarget(equation.options);
       if (!target) {
         console.warn("Slides server fallback: target disappeared:", equation.options.pageElementId);
+        changedCount++;
         continue;
       }
 
       const safeEnd = Math.min(target.textRange.getLength(), equation.options.rangeEnd);
-      if (equation.options.rangeStart >= safeEnd) continue;
+      if (equation.options.rangeStart >= safeEnd) {
+        changedCount++;
+        continue;
+      }
 
       const equationRange = target.textRange.getRange(equation.options.rangeStart, safeEnd);
+      // NOTE: this also catches offsets shifted by an earlier equation placed in the same box.
+      // The sidebar rescans after a change, so the equation is retried with fresh offsets.
+      if (!rangeStillHolds(equationRange, equation.options)) {
+        console.warn("Slides server fallback: equation text changed:", equation.options.pageElementId);
+        changedCount++;
+        continue;
+      }
       const slideNum = IntegratedApp.getBody().findIndex(s => s.getObjectId() === equation.options.slideId);
 
       // REASON: Try non-Codecogs server renderers only. MathJax has already failed, and
@@ -1432,6 +1475,7 @@ function clientRenderFailed(equations: { options: SlidesClientRenderOptions }[])
 
       if (Array.isArray(result) && result[1] === 1) {
         successCount++;
+        placedIndexes.push(equations.indexOf(equation));
       } else if (result === -100001) {
         // REASON: placeImage signals UrlFetchApp auth failure with -100001 so we can
         // distinguish it from a generic renderer outage for the sidebar's error copy.
@@ -1448,7 +1492,9 @@ function clientRenderFailed(equations: { options: SlidesClientRenderOptions }[])
       : authorizationFailure
         ? SlidesEquationRenderStatus.AuthorizationFailed
         : SlidesEquationRenderStatus.AllRenderersFailed,
-    successCount
+    successCount,
+    placedIndexes,
+    changedCount
   };
 }
 

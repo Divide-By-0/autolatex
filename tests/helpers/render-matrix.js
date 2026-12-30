@@ -125,7 +125,7 @@ function runCase({ app, renderer, delimiter, mode }, equation = '1+1=2') {
   }
   const client = renderer === 'auto' || renderer === 'mathjax';
   assert.equal(client ? payloads.length : harness.renders.length, delimiterSet.length);
-  assert.deepEqual(harness.prefs, { size: mode, delim: delimiter, renderer });
+  assert.deepEqual(harness.prefs, { size: mode, delim: delimiter, renderer, rendererChosenInSidebar: 'true' });
   const expectedIds = delimiterSet.map(d => d[6]).sort();
   if (client) {
     assert.equal(harness.urls.length, 0, 'Auto and MathJax must start locally');

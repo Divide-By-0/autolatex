@@ -61,6 +61,7 @@ interface SlidesClientRenderOptions {
   tableColumn?: number;
   rangeStart: number;
   rangeEnd: number;
+  sourceText?: string;
   fontFamily?: string;
   glyphWidths?: { [ch: string]: number };
 }
@@ -69,6 +70,8 @@ interface SlidesClientEquationRenderResult {
   lastStatus: SlidesClientRenderStatus;
   successCount: number;
   clientEquations?: SlidesClientRenderOptions[];
+  placedIndexes?: number[];
+  changedCount?: number;
 }
 
 const enum SlidesClientRenderStatus {
@@ -173,6 +176,15 @@ async function attachGlyphTables(equations: SlidesClientRenderOptions[]): Promis
   }
 }
 
+// REASON: waits before rescanning when a scan returned equations this click already placed, or
+// placement found the slide had changed. Bounded so a slide that never settles cannot loop.
+const STALE_RESCAN_DELAYS_MS = [1000, 2000, 4000];
+
+function getPlacedEquationKey(eq: SlidesClientRenderOptions) {
+  return JSON.stringify([eq.slideId, eq.pageElementId, eq.tableRow ?? null, eq.tableColumn ?? null,
+    eq.rangeStart, eq.delim[6], eq.equation]);
+}
+
 async function renderMathJaxEquation(renderOptions: SlidesClientRenderOptions) {
   return renderEquationPngWithMathJax(renderOptions, reportMathJaxClientError);
 }
@@ -252,18 +264,20 @@ function loadPreferences(choicePrefs: {size: string, delim: string, renderer: st
     $('#size').val('custom');
     $('#custom-size').val(savedSize).show();
   } else {
-    $('#size').val(savedSize);
+    $('#size').val(["smart", "inline", "med", "low"].includes(savedSize) ? savedSize : "smart");
     $('#custom-size').hide();
   }
-  $('#delimit').val(choicePrefs.delim);
+  // REASON: jQuery's val() blanks a <select> when no option matches. Nothing is saved before
+  // the first render, so fall back to the defaults instead of clearing the box.
+  const knownDelimiters = $('#delimit option').toArray().map(option => (option as HTMLOptionElement).value);
+  $('#delimit').val(knownDelimiters.includes(choicePrefs.delim) ? choicePrefs.delim : "$$");
   // REASON: Older users may have Codecogs saved from when it was the practical default.
-  // Open the sidebar on Automatic so Codecogs outages don't keep affecting them.
-  // Sciweavers gets the same treatment for a harder reason: it shut down its image endpoint,
-  // the option no longer exists in the selector, and leaving the saved value here would show
-  // an empty renderer box and send a dead choice back to the server.
-  const retiredOrDeprioritized = ["codecogs", "sciweavers"];
-  const rendererPreference = retiredOrDeprioritized.includes(choicePrefs.renderer) ? "auto" : choicePrefs.renderer;
-  const savedRenderer = ["auto", "mathjax", "texrendr"].includes(rendererPreference) ? rendererPreference : "auto";
+  // Common.getPrefs moves those to Automatic once so Codecogs outages don't keep affecting
+  // them; a Codecogs value that still arrives here was picked by the user, so keep it.
+  // Sciweavers is different: it shut down its image endpoint, the option no longer exists in
+  // the selector, and leaving the saved value here would show an empty renderer box and send
+  // a dead choice back to the server.
+  const savedRenderer = ["auto", "codecogs", "mathjax", "texrendr"].includes(choicePrefs.renderer) ? choicePrefs.renderer : "auto";
   $('#renderer').val(savedRenderer);
   $('#insert-text').prop("disabled", false);
   $('#edit-text').prop("disabled", false);
@@ -278,6 +292,13 @@ function insertText(){
   const runDots = runDotAnimation();
   const {sizeRaw, delimiter, renderer} = getCurrentSettings();
   let mathJaxRenderedCount = 0;
+  // REASON: we rescan after every batch to pick up edits made while rendering, but a rescan can
+  // read an old copy of the slide and return an equation that was just replaced. Rendering it
+  // again put two images on the slide (user report, 2026-12). The server cannot detect this,
+  // because its placement call may read the same old copy, so this click remembers what it placed.
+  const placedEquationKeys = new Set<string>();
+  let staleRescans = 0;
+  let carriedChangedCount = 0; // changes seen in a batch whose MathJax failures still need the server fallback
 
   const finishNumericRender = function(returnSuccess: number, element: HTMLButtonElement) {
     $("#loading").html('');
@@ -346,9 +367,33 @@ function insertText(){
       .replaceEquations(sizeRaw, delimiter, renderer);
   };
 
+  // Returns false once the retries are used up.
+  const rescanWhenSettled = function(element: HTMLButtonElement) {
+    if (staleRescans >= STALE_RESCAN_DELAYS_MS.length) return false;
+    setTimeout(() => requestNextMathJaxBatch(element), STALE_RESCAN_DELAYS_MS[staleRescans++]);
+    return true;
+  };
+
+  const recordPlaced = function(sent: { options: SlidesClientRenderOptions }[], result: SlidesClientEquationRenderResult) {
+    for (const index of result.placedIndexes || []) {
+      placedEquationKeys.add(getPlacedEquationKey(sent[index].options));
+    }
+    if (result.successCount > 0) staleRescans = 0;
+  };
+
   const handleMathJaxResponse = function(result: SlidesClientEquationRenderResult, element: HTMLButtonElement) {
     if (result.lastStatus === SlidesClientRenderStatus.ClientRender) {
-      const equationsToRender = result.clientEquations || [];
+      const scannedEquations = result.clientEquations || [];
+      const equationsToRender = scannedEquations.filter(eq => !placedEquationKeys.has(getPlacedEquationKey(eq)));
+      if (equationsToRender.length < scannedEquations.length) {
+        // Anything new in an old copy has unreliable offsets too, so prefer a fresh scan. If the
+        // slide never settles, still try the new ones: placement rechecks their text.
+        if (rescanWhenSettled(element)) return;
+        if (equationsToRender.length === 0) {
+          finishMathJaxRender({ lastStatus: SlidesClientRenderStatus.Success, successCount: 0 }, element);
+          return;
+        }
+      }
       if (equationsToRender.length === 0) {
         finishMathJaxRender({
           lastStatus: SlidesClientRenderStatus.AllRenderersFailed,
@@ -398,7 +443,10 @@ function insertText(){
           const handleFailedSet = () => {
             if (renderer === "auto") {
               (google.script.run as any)
-                .withSuccessHandler((response: SlidesClientEquationRenderResult, userObject: HTMLButtonElement) => handleMathJaxResponse(response, userObject))
+                .withSuccessHandler((response: SlidesClientEquationRenderResult, userObject: HTMLButtonElement) => {
+                  recordPlaced(failed, response);
+                  handleMathJaxResponse(response, userObject);
+                })
                 .withFailureHandler((msg: unknown, userObject: HTMLButtonElement) => handleFailure(msg, userObject))
                 .withUserObject(element)
                 .clientRenderFailed(failed);
@@ -410,11 +458,13 @@ function insertText(){
           if (rendered.length > 0) {
             (google.script.run as any)
               .withSuccessHandler((response: SlidesClientEquationRenderResult, userObject: HTMLButtonElement) => {
+                recordPlaced(rendered, response);
                 if (failed.length > 0) {
                   // REASON: This round's response won't pass through handleMathJaxResponse
                   // (the failed subset still needs the server round-trip), so fold its
                   // successes into the running count to keep the final summary accurate.
                   mathJaxRenderedCount += response.successCount || 0;
+                  carriedChangedCount += response.changedCount || 0;
                   handleFailedSet();
                   return;
                 }
@@ -449,6 +499,17 @@ function insertText(){
     mathJaxRenderedCount += result.successCount;
     if (result.lastStatus === SlidesClientRenderStatus.Success && result.successCount > 0) {
       requestNextMathJaxBatch(element);
+      return;
+    }
+
+    const changedCount = (result.changedCount || 0) + carriedChangedCount;
+    carriedChangedCount = 0;
+    if (changedCount > 0) {
+      if (rescanWhenSettled(element)) return;
+      $("#loading").html('');
+      clearInterval(runDots);
+      element.disabled = false;
+      showError("Your slides changed while equations were rendering. Please try again.", makeSlidesRenderStatusText(mathJaxRenderedCount));
       return;
     }
 

@@ -196,6 +196,8 @@ const invalidEquationHashTexrendrFirst50_4 = "%7FELF%01%01%01%00%00%00%00%00%00%
 // 404 page tex2img.php now serves unconditionally (see retiredRendererFamilies).
 const invalidEquationHashSciweaversFirst50 = "%0D%0A%09%3C%21DOCTYPE%20html%20PUBLIC%20%22-//W3C";
 const defaultRendererPreference = "auto";
+// Written alongside every saved renderer. See getPrefs for why its absence matters.
+const RENDERER_CHOICE_MARKER = "rendererChosenInSidebar";
 let activeRendererPreference: string | null = null;
 
 function normalizeRendererPreference(renderer: string | null | undefined) {
@@ -544,6 +546,7 @@ function savePrefs(size: string, delim: string, renderer: string = defaultRender
   userProperties.setProperty("size", size);
   userProperties.setProperty("delim", delim);
   userProperties.setProperty("renderer", normalizedRenderer);
+  userProperties.setProperty(RENDERER_CHOICE_MARKER, "true");
   // userProperties.setProperty('defaultSize', size);
 }
 
@@ -553,10 +556,12 @@ function savePrefs(size: string, delim: string, renderer: string = defaultRender
 function getPrefs() {
   const userProperties = PropertiesService.getUserProperties();
   let renderer = normalizeRendererPreference(userProperties.getProperty("renderer"));
-  if (renderer === "codecogs") {
+  if (renderer === "codecogs" && !userProperties.getProperty(RENDERER_CHOICE_MARKER)) {
     // REASON: Older installs could have Codecogs saved as their effective default.
     // During Codecogs outages that makes the first render path block before auto
     // fallback can help, so migrate saved Codecogs preferences back to Automatic.
+    // Only values saved without the marker are migrated: resetting every time meant a
+    // user who deliberately picked Codecogs lost that choice whenever the sidebar opened.
     renderer = defaultRendererPreference;
     userProperties.setProperty("renderer", renderer);
   }
